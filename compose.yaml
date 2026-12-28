@@ -7,7 +7,7 @@ x-logging: &limited-logs
 
 services:
   db:
-    image: pgvector/pgvector:pg17
+    image: pgvector/pgvector:0.8.5-pg17
     restart: unless-stopped
     stop_grace_period: 60s
     security_opt:
@@ -53,7 +53,7 @@ services:
     security_opt:
       - no-new-privileges:true
     tmpfs:
-      - /tmp:rw,nosuid,nodev,noexec,size=512m,mode=1777
+      - /tmp:rw,nosuid,nodev,noexec,size=1536m,mode=1777
     volumes:
       - app_data:/data
     ports:

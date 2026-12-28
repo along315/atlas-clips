@@ -1,0 +1,1 @@
+# Python 依赖由基础 requirements.txt 提供。运行环境需安装含 libmp3lame 的 ffmpeg、ffprobe。
