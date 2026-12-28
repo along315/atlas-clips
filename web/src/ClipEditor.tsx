@@ -3,8 +3,8 @@ import { AudioLines, Check, ChevronLeft, ChevronRight, Clipboard, FileText, Film
 import { ClipDelivery, Feedback } from "./ClipDelivery";
 import { Dialog } from "./ClipImport";
 import { ClipPlayer, type Transport } from "./ClipPlayer";
-import { capacity, problem, timecode, type Clip, type Job, type Metrics } from "./clipModel";
-import { checkSource, sampleFile } from "./clipMedia";
+import { capacity, deliverable, feedbackLabel, problem, sending, timecode, type Clip, type Job, type Metrics } from "./clipModel";
+import { checkSource } from "./clipMedia";
 
 /** 本地导出草稿。原始候选不变，入库时仅使用未经修改的原记录。 */
 interface EditProps {
@@ -117,13 +117,13 @@ export function ClipEditor({ job, canWrite, visible, file, connect, reload, metr
   }
   useEffect(reveal, [active?.id, transcript, visible]);
   /** 打开重新关联文件选择器，无参数、返回值或异常。 */
-  function reconnect(): void { original.current?.click(); }
-  /** 比对 File 或合成样本与当前任务，返回 Promise<void>，不匹配时不替换旧文件。 */
-  async function associate(candidate?: File): Promise<void> {
+  function reconnect(): void { if (!checking && !job.sample) original.current?.click(); }
+  /** 比对实际 File与当前任务，返回 Promise<void>，不匹配时不替换旧文件。 */
+  async function associate(candidate: File): Promise<void> {
     setError("");
     setChecking(true);
     try {
-      const source = candidate ?? await sampleFile(new AbortController().signal);
+      const source = candidate;
       await checkSource(source, job);
       connect(source);
     } catch (error) { setError(problem(error)); }
@@ -135,8 +135,6 @@ export function ClipEditor({ job, canWrite, visible, file, connect, reload, metr
     event.target.value = "";
     if (candidate) void associate(candidate);
   }
-  /** 关联当前店铺合成样本，无参数、返回值或异常。 */
-  function example(): void { void associate(); }
   /** 由 Clip 候选定位到实际起点，选择筛选外的波形区间时解除筛选，无返回值或异常。 */
   function activate(clip: Clip): void {
     if (clip.score < score) setScore(0);
@@ -230,7 +228,7 @@ export function ClipEditor({ job, canWrite, visible, file, connect, reload, metr
         </button>
       </div>
       {current && <div className="clip-card-body">
-        <p>{clip.copy}</p><div className="clip-advice"><Sparkles size={15} />{clip.suggestion}</div>
+        <p>{clip.copy}</p>{clip.evidence && <small>选段依据 · {clip.evidence}</small>}<div className="clip-advice"><Sparkles size={15} />{clip.suggestion}</div>
         <div className="actions">
           <button className="small" onClick={audition} disabled={!linked}><Play />播放选段</button>
           {canWrite && <button className="primary small" onClick={single} disabled={!linked}><SquarePlay />生成成片</button>}
@@ -254,13 +252,12 @@ export function ClipEditor({ job, canWrite, visible, file, connect, reload, metr
   }
   return <div className="clip-layout" hidden={!visible}>
     <div className="clip-stage">
-      <ClipPlayer ref={player} job={job} clips={clips} file={file} active={active} activate={activate} reconnect={reconnect} />
+      <ClipPlayer ref={player} job={job} clips={clips} file={file} active={active} activate={activate} reconnect={reconnect} checking={checking} />
       <input type="file" hidden ref={original} aria-label="重新关联原片" accept="video/*" onChange={picked} />
       <div className="between clip-file">
-        <span><Film size={16} />{file?.name ?? (job.sample ? "合成示例" : "本地原片")} · {capacity(job.original_bytes)}</span>
+        <span><Film size={16} />{job.sample ? "合成示例" : file?.name ?? "本地原片"} · {capacity(job.original_bytes)}</span>
         <div className="actions">
-          {!linked && <button className="link" onClick={example} disabled={checking}>关联合成示例</button>}
-          {!job.sample && <button className="link" onClick={reconnect} disabled={checking}><FolderOpen />{checking ? "核对中" : linked ? "重新关联" : "选择原片"}</button>}
+          {!job.sample && linked && <button className="link" onClick={reconnect} disabled={checking}><FolderOpen />{checking ? "核对中" : "重新关联"}</button>}
         </div>
       </div>
       {error && <div className="notice danger" role="alert">{error}</div>}
@@ -276,7 +273,8 @@ export function ClipEditor({ job, canWrite, visible, file, connect, reload, metr
         {matches.length > 50 && <div className="pagination"><button onClick={previous} disabled={!page} aria-label="上一页"><ChevronLeft /></button>
           {page + 1} / {Math.ceil(matches.length / 50)}<button onClick={next} disabled={(page + 1) * 50 >= matches.length} aria-label="下一页"><ChevronRight /></button></div>}
         <div className="clip-bottom">{job.feedback_id ? <small className="clip-good">已回流 · {job.feedback_id}</small> :
-          canWrite && job.transcript.length > 0 ? <button className="wide" onClick={send}><Send />回流转写</button> : <small>共 {matches.length} 条</small>}</div>
+          canWrite && deliverable(job) && job.transcript.length > 0 && !sending(job) && job.feedback_status !== "sent" ?
+          <button className="wide" onClick={send}><Send />{job.feedback_status === "failed" ? "重试回流" : "回流转写"}</button> : <small>{!job.sample && !deliverable(job) && job.transcript.length ? "来源待核实" : feedbackLabel(job)} · 共 {matches.length} 条</small>}</div>
       </> : <>
         <div className="clip-filter between">
           {canWrite ? <label className="check"><input type="checkbox" checked={all && filtered.length > 0} disabled={!filtered.length} onChange={selectAll} />全选当前</label> : <small>只读预览</small>}
@@ -293,6 +291,6 @@ export function ClipEditor({ job, canWrite, visible, file, connect, reload, metr
     </section>
     {editing && active && <EditClip clip={active} limit={job.duration} position={player.current?.current() ?? 0} save={save} close={cancelEdit} />}
     {batch && <ClipDelivery clips={batch} source={file} job={job} close={closeBatch} reload={reload} metrics={metrics} modified={new Set(drafts.keys())} />}
-    {feedback && <Feedback job={job} close={closeFeedback} reload={reload} />}
+    {feedback && canWrite && deliverable(job) && <Feedback job={job} close={closeFeedback} reload={reload} />}
   </div>;
 }

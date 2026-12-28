@@ -6,7 +6,7 @@
 
 ## 运行与选择模式
 
-Python 3.12 的依赖由仓内 `requirements.txt` 固定。`requirements-domain.txt` 没有额外 Python 依赖。系统需要 PATH 可找到带 libmp3lame 的 FFmpeg 和 FFprobe，运行测试还需 libx264。镜像已经包含媒体工具。按[运维手册](OPERATIONS.md)初始化数据库和账号。干净的隔离环境中可执行以下命令，数据库 URL 和口令由环境注入。
+Python 3.12 的依赖由仓内 `requirements.txt` 固定。`requirements-domain.txt` 固定本机语音识别用的 pywhispercpp 和 NumPy。系统需要 PATH 可找到带 libmp3lame 的 FFmpeg 和 FFprobe，运行测试还需 libx264。镜像已经包含媒体工具。按[运维手册](OPERATIONS.md)初始化数据库和账号。干净的隔离环境中可执行以下命令，数据库 URL 和口令由环境注入。
 
 ```bash
 python -m pip install -r requirements-dev.txt
@@ -128,3 +128,7 @@ CLIPS_LONG_TEST=1 pytest -q -s tests/test_domain_experiments.py
 共享适配器落地后另外执行 `pytest -q tests/test_domain_timeline.py -k shared_runtime`，1 项通过。`test_shared_runtime_validates_request_and_response` 只替换共享模块的网络发送边界，实际执行请求校验、模型名映射、单选 JSON 解包和候选校验，断言历史金额与邮箱没有进入该请求。未请求在线模型。
 
 最后按默认命令 `pytest -q tests/test_domain*.py` 复跑，29 项通过，1 项条件跳过，耗时 32.53 秒。该跳过项是上文已单独开启并实测的六小时实验。
+
+## 浏览器转码组件的分发
+
+本仓以 [依赖锁文件](../web/package-lock.json) 固定 `@ffmpeg/core` 0.12.10，该组件的包元数据标注 GPL-2.0-or-later。仓库未提交编译后的 WASM 和前端产物。部署静态文件或对外提供构建镜像前，核对实际构建的编解码器、版权声明、许可证和对应源代码的交付安排。相关组件权利以各自许可证为准。

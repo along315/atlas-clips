@@ -24,10 +24,11 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 from starlette.datastructures import FormData, UploadFile
 
-from .clip_delivery import deliver, save_feedback, transcript_parts
+from .clip_delivery import deliver, ensure_delivery, operator, submit_feedback
 from .clip_media import AUDIO_LIMIT, CLIP_LIMIT, LINKED_SAMPLE, run_media, sample_audio, validate_audio, validate_clip
 from .clip_providers import modes
-from .clip_store import Audio, Delivery, Event, Job, append_event, enqueue, fingerprint, iso, uid
+from .clip_sources import asr_readiness, auto_feedback, demo_audio, demo_text, production, provenance, sample_available
+from .clip_store import Audio, Checkpoint, Delivery, Event, Job, append_event, enqueue, fingerprint, iso, uid
 from .clip_timeline import ClipError, clean_text, parse_subtitles
 from .clip_worker import serve
 from .core import Actor, SessionLocal, actor, audit, db, peer, require
@@ -44,7 +45,7 @@ class Input(BaseModel):
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
     title: str = Field(min_length=1, max_length=120)
     template: Literal["live", "interview", "lecture"]
-    product_id: str = Field(default="TRAVEL-01", pattern=r"^[a-zA-Z0-9._-]{1,80}$")
+    product_id: str | None = Field(default=None, pattern=r"^[a-zA-Z0-9._-]{1,80}$")
     original_bytes: int = Field(gt=0, le=10**15)
     request_id: str = Field(default_factory=uid, pattern=r"^[a-zA-Z0-9._-]{1,96}$")
     subtitles: str = ""
@@ -100,6 +101,8 @@ def sample_text(shop: str) -> str:
 
 def seed(session: Session, shop_id: str) -> None:
     """在调用者 session:Session 为 shop_id:str 幂等入队真实合成素材，无返回，缺样本或转码失败抛 ClipError。"""
+    if production():
+        raise ClipError("正式部署禁止初始化演示内容")
     request_id = "builtin-guide-v1"
     if session.scalar(select(Job.id).where(Job.shop_id == shop_id, Job.request_id == request_id)):
         return
@@ -114,12 +117,15 @@ def seed(session: Session, shop_id: str) -> None:
         enqueue(session, Actor("seed", "admin", shop_id, "合成样本"), path, request_id,
                 sample=True, title="远行服务包 · 行前清单" if shop_id == "shop-b" else "远行服务包 · 使用指南直播",
                 template="live", product_id="TRAVEL-01", original_bytes=video.stat().st_size,
-                subtitles=parse_subtitles(sample_text(shop_id), duration), duration=duration, asr_mode="subtitles", analysis_mode="local")
+                subtitles=parse_subtitles(sample_text(shop_id), duration), duration=duration, asr_mode="subtitles", analysis_mode="local",
+                provenance={**provenance("subtitles", "local"), "demo": True})
 
 
 @router.get("/sample")
 def sample(me: Actor = Depends(read_access)) -> Response:
     """向有权限的 me:Actor 返回固定合成原片 Response，资源缺失抛 503。"""
+    if not sample_available():
+        raise HTTPException(404, "未开放演示素材")
     if not LINKED_SAMPLE.is_file():
         raise HTTPException(503, "仓内合成样本缺失")
     if me.shop_id == "shop-b":
@@ -133,6 +139,8 @@ def sample(me: Actor = Depends(read_access)) -> Response:
 @router.get("/sample/subtitles")
 def sample_subtitles(me: Actor = Depends(read_access)) -> dict:
     """为 me:Actor 返回对应样本字幕字典，文件不可用时抛 503。"""
+    if not sample_available():
+        raise HTTPException(404, "未开放演示素材")
     try:
         return {"subtitles": sample_text(me.shop_id)}
     except (OSError, ClipError) as exc:
@@ -142,6 +150,8 @@ def sample_subtitles(me: Actor = Depends(read_access)) -> dict:
 def fetch(session: Session, me: Actor, job_id: str, lock: bool = False) -> Job:
     """按 session:Session、me:Actor、job_id:str 和 lock:bool 查店内任务，返回 Job，未知或越权抛 404。"""
     query = select(Job).where(Job.shop_id == me.shop_id, Job.id == job_id)
+    if production():
+        query = query.where(Job.sample.is_(False))
     job = session.scalar(query.with_for_update() if lock else query)
     if not job:
         audit(session, me, "clips.resource.denied", fingerprint({"id": job_id})[:24])
@@ -162,12 +172,14 @@ def view(job: Job, session: Session | None = None) -> dict:
     """将 job:Job 序列化为摘要，传入 session:Session 时附详情，返回字典，数据库异常向上传递。"""
     data = {name: getattr(job, name) for name in ("id", "title", "product_id", "template", "status", "stage", "progress",
             "error", "duration", "original_bytes", "audio_bytes", "asr_mode", "analysis_mode", "sample", "attempts",
-            "feedback_id", "clip_count")}
+            "feedback_id", "clip_count", "feedback_status", "feedback_attempts", "feedback_error")}
     data.update(created_at=iso(job.created_at), saved_percent=round(100 * (1 - job.audio_bytes / job.original_bytes), 3),
                 metrics={**job.metrics, **job.server_metrics})
     if session:
         receipts = session.scalars(select(Delivery).where(Delivery.shop_id == job.shop_id, Delivery.job_id == job.id)).all()
         assets = {row.key: row.remote_id for row in receipts}
+        data["provenance"] = {name: job.provenance.get(name, "") for name in
+                              ("asr_mode", "analysis_mode", "asr_model", "analysis_model", "language")}
         data.update(clips=[{**clip, "asset_id": assets.get(clip["id"])} for clip in job.clips],
                     events=events_since(session, job, 0), waveform=job.waveform, transcript=job.transcript,
                     delivery_errors={row.key: row.error for row in receipts if row.error})
@@ -180,11 +192,17 @@ def jobs(limit: int = Query(50, ge=1, le=100), offset: int = Query(0, ge=0), me:
     """按 limit:int 和 offset:int 在 session:Session 分页读取 me:Actor 所属店铺，返回摘要字典，配置错误抛 503。"""
     try:
         asr, model = modes()
+        automatic = auto_feedback()
     except ClipError as exc:
         raise HTTPException(503, str(exc)) from exc
-    rows = session.scalars(select(Job).where(Job.shop_id == me.shop_id).order_by(Job.created_at.desc(), Job.id)
-                           .offset(offset).limit(limit))
-    return {"items": [view(job) for job in rows], "asr_mode": asr, "analysis_mode": model}
+    query = select(Job).where(Job.shop_id == me.shop_id)
+    if production():
+        query = query.where(Job.sample.is_(False))
+    rows = session.scalars(query.order_by(Job.created_at.desc(), Job.id).offset(offset).limit(limit))
+    ready, note = asr_readiness(asr)
+    return {"items": [view(job) for job in rows], "asr_mode": asr, "analysis_mode": model,
+            "asr_ready": ready, "asr_note": note, "auto_feedback": automatic,
+            "sample_available": sample_available(), "production": production()}
 
 
 @router.get("/jobs/{job_id}")
@@ -253,6 +271,8 @@ def create(request: Request, form: FormData = Depends(bounded_form), me: Actor =
         raise HTTPException(422, "请检查标题、模板、商品、原片字节数及上传字段") from exc
     except ClipError as exc:
         raise HTTPException(503, str(exc)) from exc
+    if production() and not info.product_id:
+        raise HTTPException(422, "正式任务必须指定已授权的商品编码")
     if info.request_id.startswith("builtin-"):
         raise HTTPException(422, "请求标识为保留前缀")
     with input_path(form.get("audio"), AUDIO_LIMIT) as path:
@@ -261,13 +281,27 @@ def create(request: Request, form: FormData = Depends(bounded_form), me: Actor =
             subtitles = parse_subtitles(info.subtitles, duration)
         except ClipError as exc:
             raise HTTPException(422, str(exc)) from exc
-        # 纯音轨不能交给文本模型。入队时就锁定实际算法，保证任务详情、恢复和审计一致。
+        # 旧版下载的合成音轨、字幕也必须保留来源，不能通过改名或重新编码进入正式服务。
+        try:
+            demo = demo_text(subtitles) or demo_audio(path, duration)
+        except (OSError, ClipError) as exc:
+            raise HTTPException(503, "暂时无法核对素材来源") from exc
+        if production() and demo:
+            raise HTTPException(422, "演示音轨或演示字幕不能用于正式任务")
         source = "subtitles" if subtitles else asr
+        if production() and not subtitles:
+            ready, note = asr_readiness(asr)
+            if not ready:
+                raise HTTPException(422 if asr == "local" else 503, note)
         analysis = "local" if source == "local" else model
+        try:
+            origin = {**provenance(source, analysis), "demo": demo}
+        except (ClipError, OSError) as exc:
+            raise HTTPException(503, str(exc) if isinstance(exc, ClipError) else "语音模型不可用") from exc
         for attempt in range(2):
             try:
                 job, created = enqueue(session, me, path, info.request_id, title=clean_text(info.title)[:120],
-                                       product_id=info.product_id, template=info.template, sample=False,
+                                       product_id=info.product_id or "", template=info.template, sample=False, provenance=origin,
                                        original_bytes=info.original_bytes, duration=duration, subtitles=subtitles,
                                        asr_mode=source, analysis_mode=analysis)
                 # 音轨净字节和实际接收的 multipart 体积独立留证，重放也占用上传带宽。
@@ -295,6 +329,16 @@ def retry(job_id: str, me: Actor = Depends(write_access), session: Session = Dep
                                sequence=Job.sequence + 1).returning(Job).execution_options(populate_existing=True))
     if not recovered:
         raise HTTPException(409, "仅失败任务可以恢复，或已有其他人处理")
+    # 上游合法返回全空结果时，没有任何可复用的语义。只重算空阶段，保留已完成的非空转写和分析。
+    checkpoints = session.scalars(select(Checkpoint).where(Checkpoint.job_id == job_id,
+                                                          Checkpoint.shop_id == me.shop_id)).all()
+    for stage, field in (("audio:", "rows"), ("analysis:", "clips")):
+        records = [row for row in checkpoints if row.key.startswith(stage)]
+        if stage == "audio:" and recovered.asr_mode in {"local", "subtitles"}:
+            continue
+        if records and not any(row.result.get(field) for row in records):
+            for record in records:
+                session.delete(record)
     append_event(session, recovered, "已请求恢复，保留成功窗口和分析批次")
     audit(session, me, "clips.retry", job.id)
     session.commit()
@@ -369,8 +413,7 @@ def publish(job_id: str, clip_id: str, form: FormData = Depends(bounded_form), m
             session: Session = Depends(db)) -> dict:
     """验证 me:Actor 选择的 job_id:str 和 clip_id:str，将 form:FormData 成片经 session:Session 去重投递，返回回执，异常抛 4xx/5xx。"""
     job = fetch(session, me, job_id)
-    if job.status != "completed":
-        raise HTTPException(409, "请等待分析完成")
+    ensure_delivery(job)
     clip = next((row for row in job.clips if row["id"] == clip_id), None)
     if not clip:
         raise HTTPException(404, "该任务没有此候选片段")
@@ -388,33 +431,19 @@ def publish(job_id: str, clip_id: str, form: FormData = Depends(bounded_form), m
 
         def send() -> httpx.Response:
             """使用已复核的店铺身份与固定字段上传成片，无参数，返回 Response，配置异常抛 HTTPException。"""
+            verified = operator(session, me.shop_id, me.user_id, me.trace_id)
+            session.commit()
             with path.open("rb") as media:
-                return peer("atlas-assets", me, "POST", "/api/assets/import", data=data,
+                return peer("atlas-assets", verified, "POST", "/api/assets/import", data=data,
                             files={"file": ("clip.mp4", media, "video/mp4")}, timeout=60)
 
         audit(session, me, "clips.selected.upload", job.id, {"clip_id": clip_id, "bytes": path.stat().st_size})
         session.commit()
-        return deliver(session, me, job.id, clip_id, digest, send)
+        return deliver(session, me, job.id, clip_id, digest, send, job.product_id)
 
 
 @router.post("/jobs/{job_id}/feedback")
 def feedback(job_id: str, me: Actor = Depends(write_access), session: Session = Depends(db)) -> dict:
     """按 job_id:str 将 me:Actor 选用的转写经 session:Session 分批送待审，返回回执字典，空文本或失败抛 4xx/5xx。"""
     job = fetch(session, me, job_id)
-    if job.status != "completed" or not job.transcript:
-        raise HTTPException(409, "没有可回流的语义转写，请先完成带字幕或语音识别的任务")
-    results = []
-    for index, text in enumerate(transcript_parts(job.transcript), start=1):
-        key = f"transcript-v1-{index}"
-        body = {"source": "P09", "external_id": f"{job.id}:{key}", "product_id": job.product_id, "text": text}
-
-        def send(payload: dict = body) -> httpx.Response:
-            """发送本批 payload:dict 到待审区，返回 Response，未配置或下游异常抛 HTTPException。"""
-            return peer("atlas-conversations", me, "POST", "/api/ingest", json=payload)
-
-        results.append(deliver(session, me, job.id, key, fingerprint(body), send))
-    if not results:
-        raise HTTPException(409, "转写内容为空")
-    save_feedback(session, me, job.id, results[0]["id"])
-    return {"id": results[0]["id"], "ids": [row["id"] for row in results],
-            "duplicate": all(row["duplicate"] for row in results)}
+    return submit_feedback(session, job, peer, me)

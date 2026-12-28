@@ -4,13 +4,14 @@ import json
 import math
 import re
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Iterable
 
 RATE = 16_000
 SPAN = 1_500
 CONTEXT = 5
 TEMPLATES = {
-    "live": ("直播亮点", "卖点演示、观众提问与答复", "保留演示动作，在关键卖点处加字幕", "演示|指南|包含|重点|推荐|展示"),
+    "live": ("直播亮点", "卖点演示、观众提问与答复", "保留演示动作，在关键卖点处加字幕", r"演示|包含|重点|推荐|展示|适合|支持|切换|可以|使用|\b(?:includes?|features?|supports?)\b"),
     "interview": ("访谈问答", "完整问答、分歧和经验", "保留提问与回答的衔接，切镜避开说话中段", "为什么|怎么|如何|经历|问题|回答|[？?]"),
     "lecture": ("讲座要点", "定义、步骤、案例和结论", "按步骤加章节标题，留足展示图表的时间", "首先|其次|步骤|结论|例如|最后|方法"),
 }
@@ -28,6 +29,7 @@ class Window:
     end: int
     core_start: int
     core_end: int
+    source: Path | None = None
 
     @property
     def offset(self) -> float:
@@ -150,6 +152,9 @@ def batches(rows: list[dict], budget: int = 6000, flank: int = 450) -> Iterable[
     costs = [token_estimate(row) for row in rows]
     if flank < 0 or budget <= 2 * flank or any(cost > budget - 2 * flank for cost in costs):
         raise ClipError("单条转写超出分析预算，请拆分字幕")
+    # 长字幕可能比固定的上下文预算还大。尽量预留两侧各一整句，同时保证至少能放下核心句。
+    longest = max(costs, default=0)
+    flank = max(flank, min(longest, (budget - longest) // 2))
     first = 0
     while first < len(rows):
         last, remain = first, budget - 2 * flank
@@ -194,37 +199,66 @@ def select_clips(rows: Iterable[dict], limit: int = 120) -> list[dict]:
     return sorted(chosen, key=_time_key)
 
 
-def local_clips(rows: list[dict], template: str, duration: float, energy: list[float]) -> list[dict]:
-    """依据 rows:list[dict]、template:str、duration:float 秒和每秒 energy:list[float] 选段，返回列表，模板未知抛 KeyError。"""
-    topic, focus, advice, pattern = TEMPLATES[template]
-    result = []
-    if rows:
-        groups = []
-        for row in rows:
-            if not groups or row["end"] - groups[-1][0]["start"] > 32 or row["start"] - groups[-1][-1]["end"] > 4:
-                groups.append([])
-            groups[-1].append(row)
-    else:
-        # 没有语义输入时只按实测声音能量分窗。禁止将检测到的声音编造成转写。
-        interval = min(35, max(3, math.ceil(duration / 5)))
-        groups = [[{"start": i, "end": min(duration, i + interval), "text": ""}]
-                  for i in range(0, math.ceil(duration), interval)]
-    for group in groups:
-        start, end = group[0]["start"], max(r["end"] for r in group)
-        if end - start < 0.5:
+def acoustic_groups(energy: list[float], duration: float) -> list[list[dict]]:
+    """按 energy:list[float] 每秒相对响度与 duration:float 有效秒数划分连续声音，返回区间组列表，参数无效抛 ValueError。"""
+    groups = []
+    first = 0
+    while first < len(energy):
+        if energy[first] < 0.015:
+            first += 1
             continue
-        if end - start >= duration - 0.25:
-            # 为原片的音频编码填充保留容差，不能把整片当成候选投递。
-            end = round(start + max(0.5, (end - start) * 0.7), 3)
-        end = min(end, start + 120)
+        last = first + 1
+        while last < len(energy) and energy[last] >= 0.015 and last - first < 35:
+            last += 1
+        # 连续有声时，在后半段的音量谷底断开，避免机械等分或把整部原片视作亮点。
+        if last - first >= 3 and (last - first == 35 or (first == 0 and last >= duration - 0.25)):
+            left = first + (last - first) // 2
+            last = min(range(left, last), key=energy.__getitem__)
+        groups.append([{"start": first, "end": min(last, duration), "text": ""}])
+        first = last
+    return groups
+
+
+def local_clips(rows: list[dict], template: str, duration: float, energy: list[float]) -> list[dict]:
+    """按 rows:list[dict]、template:str、duration:float 秒和 energy:list[float] 实测响度生成可解释候选，返回列表，模板未知抛 KeyError。"""
+    topic, focus, advice, pattern = TEMPLATES[template]
+    groups = []
+    for row in rows:
+        # 句间长停顿优先断开，连续讲解仅在已有句界切分，绝不按整片固定百分比截断台词。
+        if (not groups or row["end"] - groups[-1][0]["start"] > 32
+                or row["start"] - groups[-1][-1]["end"] > 4):
+            groups.append([])
+        groups[-1].append(row)
+    if not rows:
+        groups = acoustic_groups(energy, duration)
+    elif (len(groups) == 1 and len(rows) > 1
+          and max(r["end"] for r in rows) - rows[0]["start"] >= duration - 0.25):
+        # 短录屏也可能恰好从第一句话延伸到最后一帧，选择停顿最长的句间分界。
+        split = max(range(1, len(rows)), key=lambda i: (rows[i]["start"] - rows[i - 1]["end"],
+                                                        -abs(rows[i]["start"] - duration / 2)))
+        groups = [rows[:split], rows[split:]]
+    result = []
+    for group in groups:
+        start, end = group[0]["start"], min(duration, max(r["end"] for r in group))
+        if not 0.5 <= end - start <= 120 or end - start >= duration - 0.25:
+            continue
         section = energy[int(start):math.ceil(end)]
         mean = sum(section) / max(1, len(section))
-        if not rows and mean < 0.015:
-            continue
-        words = " ".join(r["text"] for r in group if r["start"] < end)
-        matches = min(4, len(re.findall(pattern, words)))
-        score = min(100, round(40 + 27 * mean + 6 * matches + min(9, (end - start) / 3)))
-        title = f"{topic} · {words[:28]}" if rows else f"{topic} · 声音片段 {int(start // 60):02d}:{int(start % 60):02d}"
-        copy = words[:300] if words else f"仅检测声音强度，请试听并核对{focus}。"
-        result.append({"start": start, "end": end, "score": score, "title": title, "copy": copy, "suggestion": advice})
+        variation = max(section, default=0) - min(section, default=0)
+        words = " ".join(r["text"] for r in group)
+        if rows:
+            signals = set(re.findall(pattern, words.casefold()))
+            # 以不同主题词、语句信息量、相对音强和音量变化四项共同排序，重复刷词不会不断加分。
+            units = re.findall(r"[a-z0-9]+|[^\W_]", words.casefold())
+            richness = min(1, len(set(units)) / max(6, (end - start) * 2))
+            score = round(35 * (1 - math.exp(-len(signals))) + 30 * richness + 25 * mean + 10 * variation)
+            evidence = f"{len(group)} 句，模板命中 {len(signals)} 类，信息密度 {richness:.0%}，相对音强 {mean:.0%}，起伏 {variation:.0%}"
+            title, copy = f"{topic} · {words[:28]}", words[:300]
+        else:
+            score = round(70 * mean + 30 * variation)
+            evidence = f"仅声音，相对音强 {mean:.0%}，起伏 {variation:.0%}"
+            title = f"{topic} · 声音片段 {int(start // 60):02d}:{int(start % 60):02d}"
+            copy = f"仅检测声音强度，请试听并核对{focus}。"
+        result.append({"start": start, "end": end, "score": score, "title": title, "copy": copy,
+                       "suggestion": advice, "evidence": evidence})
     return result

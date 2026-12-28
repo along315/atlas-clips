@@ -244,3 +244,12 @@
   .clip-candidates .tabs button { gap: 4px; }
   .clip-card { padding-inline: 9px; }
 }
+
+/* 导入期间让文件、实际模型和错误同屏，长提示允许在窄屏换行。 */
+[data-product="clips"] .clip-import-page { width: min(100%, 780px); margin-inline: auto; }
+[data-product="clips"] .clip-import-page > form > label:not(.check) { display: grid; gap: 6px; }
+[data-product="clips"] .clip-import-page .inset { gap: 6px; font-size: 13px; }
+[data-product="clips"] .clip-shop { overflow-wrap: anywhere; }
+@media (max-width: 640px) {
+  [data-product="clips"] .top-actions .badge.info { display: none; }
+}

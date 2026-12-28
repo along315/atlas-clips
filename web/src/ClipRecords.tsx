@@ -1,6 +1,6 @@
 import { useState, type ChangeEvent } from "react";
 import { Activity, ArrowRight, AudioLines, CheckCircle2, ChevronLeft, ChevronRight, Clock3, FileVideo, Gauge, History, RefreshCw, Search, TriangleAlert } from "lucide-react";
-import { analyses, capacity, inProgress, states, templates, timecode, timestamp, voices, type Job, type Summary } from "./clipModel";
+import { analyses, capacity, feedbackLabel, inProgress, states, templates, timecode, timestamp, voices, type Job, type Summary } from "./clipModel";
 
 /** 按任务摘要 Summary 展示真实状态，返回 JSX，无异常。 */
 export function Status({ item }: { item: Summary }) {
@@ -44,7 +44,7 @@ export function HistoryPanel({ list, page, open, load, busy }: HistoryProps) {
       <td className="wrap"><button className="link" disabled={busy} onClick={select}>{item.title}</button><small>{item.product_id} · {templates[item.template]}</small></td>
       <td className="timecode">{timecode(item.duration)}</td>
       <td><Status item={item} />{inProgress(item) && <small>{item.progress}%</small>}</td>
-      <td>{voices[item.asr_mode]}</td><td>{item.clip_count} 段</td>
+      <td>{voices[item.asr_mode]}<small>{feedbackLabel(item)}</small></td><td>{item.clip_count} 段</td>
       <td>{timestamp(item.created_at)}</td>
       <td><button className="small" onClick={select} disabled={busy}>打开<ArrowRight /></button></td>
     </tr>);
@@ -62,7 +62,7 @@ export function HistoryPanel({ list, page, open, load, busy }: HistoryProps) {
       {(state || term || template) && <button className="link" onClick={reset}>清除筛选</button>}
     </div>
     {rows.length ? <div className="table-wrap"><table><thead><tr>
-      <th>任务 / 商品</th><th>音轨时长</th><th>状态</th><th>转写方式</th><th>候选</th><th>创建时间</th><th>操作</th>
+      <th>任务 / 商品</th><th>音轨时长</th><th>状态</th><th>转写 / 回流</th><th>候选</th><th>创建时间</th><th>操作</th>
     </tr></thead><tbody>{rows}</tbody></table></div> : <div className="empty">当前页没有匹配的任务。</div>}
     <div className="pagination">第 {page + 1} 页 · 本页命中 {rows.length} 项
       <button className="icon-btn" aria-label="上一页" disabled={busy || !page} onClick={previous}><ChevronLeft /></button>
@@ -108,7 +108,7 @@ export function ProcessingData({ job }: { job: Job }) {
   return <>
     <section className="stats clip-stats" aria-label="音轨数据">
       <div className="stat"><FileVideo /><span>原片大小</span><strong>{capacity(job.original_bytes)}</strong><small>{job.original_bytes.toLocaleString()} 字节</small></div>
-      <div className="stat"><AudioLines /><span>实际上传音轨</span><strong>{capacity(job.audio_bytes)}</strong><small>{job.audio_bytes.toLocaleString()} 字节</small></div>
+      <div className="stat"><AudioLines /><span>{job.sample ? "合成音轨大小" : "实际上传音轨"}</span><strong>{capacity(job.audio_bytes)}</strong><small>{job.audio_bytes.toLocaleString()} 字节</small></div>
       <div className="stat"><Gauge /><span>{job.saved_percent >= 0 ? "音频较原片减少" : "音频较原片增加"}</span>
         <strong>{Math.abs(job.saved_percent).toFixed(2)}%</strong><small>按文件字节数计算</small></div>
       <div className="stat"><Clock3 /><span>音轨时长</span><strong>{timecode(job.duration, true)}</strong><small>16 kHz · 单声道 · 64 kbps</small></div>
@@ -122,11 +122,15 @@ export function ProcessingData({ job }: { job: Job }) {
       </section>
       <section className="panel"><div className="panel-head"><h2><AudioLines />服务端处理</h2></div>
         <dl className="kv"><dt>{voices[job.asr_mode]}</dt><dd>{elapsed(m.audio_ms)}</dd><dt>{analyses[job.analysis_mode]}</dt><dd>{elapsed(m.analysis_ms)}</dd>
+          <dt>{job.asr_mode === "subtitles" ? "字幕解析器" : job.asr_mode === "local" ? "音量算法" : "语音模型"}</dt><dd>{job.provenance?.asr_model || (job.asr_mode === "subtitles" || job.asr_mode === "local" ? "未调用" : "未记录")}</dd>
+          <dt>{job.analysis_mode === "local" ? "分析算法" : "分析模型"}</dt><dd>{job.provenance?.analysis_model || (job.analysis_mode === "local" ? "本地规则" : "未记录")}</dd>
+          {job.provenance?.language && <><dt>语音语言</dt><dd>{job.provenance.language}</dd></>}
           <dt>音频窗口 / 分析批次</dt><dd>{m.audio_windows ?? "—"} / {m.analysis_batches ?? "—"}</dd>
           <dt>恢复批次</dt><dd>{m.resumed_batches ?? "—"}</dd><dt>处理总耗时</dt><dd>{elapsed(m.total_ms)}</dd></dl>
       </section>
     </div>
     <section className="panel"><div className="panel-head"><h2><CheckCircle2 />投递记录</h2><small>任务编号 · {job.id}</small></div>
+      <p>转写 · {feedbackLabel(job)} · 尝试 {job.feedback_attempts ?? "—"} 次</p>
       {receipts.length ? <ul className="clip-receipts">{receipts}</ul> : <span className="muted">暂未收到投递回执</span>}</section>
   </>;
 }

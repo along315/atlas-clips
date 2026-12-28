@@ -1,1 +1,4 @@
-# Python 依赖由基础 requirements.txt 提供。运行环境需安装含 libmp3lame 的 ffmpeg、ffprobe。
+# 本地 CPU Whisper 只加载运维预置的 GGML 模型，服务运行时不自动下载。
+pywhispercpp==1.4.0
+numpy==2.5.5
+# 系统依赖为带 libmp3lame 的 ffmpeg 与 ffprobe。

@@ -6,13 +6,17 @@ import logging
 import tempfile
 import threading
 import time
+from dataclasses import replace
 from pathlib import Path
 
+from fastapi import HTTPException
 from sqlalchemy import select
 from sqlalchemy.exc import SQLAlchemyError
 
 from . import clip_providers as providers
 from .clip_media import decode, energies, normalize
+from .clip_delivery import operator, run_feedback
+from .clip_sources import ASR_MODES, compact, demo_audio, demo_text, production, provenance, whisper
 from .clip_store import Audio, Checkpoint, Job, Lease, LostLease, advance, claim, fingerprint, owns, renew
 from .clip_timeline import RATE, ClipError, batches, local_clips, select_clips, stitch, windows
 from .core import SessionLocal
@@ -48,12 +52,33 @@ def check_active(lease: Lease, stop: threading.Event) -> None:
         raise LostLease
 
 
+def verify_job(job: Job) -> None:
+    """按 job:Job 核对操作人、模型身份及正式来源，无返回，撤权或配置变化抛 ClipError。"""
+    if production() and (job.sample or not job.product_id or job.provenance.get("demo") or job.asr_mode == "local"):
+        raise ClipError("正式队列禁止处理示例、纯音量或未绑定商品的任务")
+    if not job.sample:
+        with SessionLocal() as session:
+            try:
+                operator(session, job.shop_id, job.creator)
+            except HTTPException as exc:
+                raise ClipError("任务创建人已失去本店运营权限") from exc
+    if job.asr_mode in ASR_MODES and providers.modes()[0] != job.asr_mode:
+        raise ClipError("语音模式已更改，请恢复原配置后继续")
+    if job.provenance:
+        current = provenance(job.asr_mode, job.analysis_mode)
+        if any(current[name] != job.provenance.get(name) for name in ("asr_model", "analysis_model", "language", "endpoint")):
+            raise ClipError("任务模型或识别语种已更改，禁止混用不同版本的检查点")
+
+
 def process(lease: Lease, stop: threading.Event) -> None:
     """按 lease:Lease 跑转写和选段，依 stop:Event 安全停止，无返回，业务异常抛 ClipError，失权抛 LostLease。"""
     begin = time.monotonic()
     with tempfile.TemporaryDirectory(prefix="clip-work-") as root:
         path = Path(root) / "track.mp3"
         job, saved = load(lease, path)
+        verify_job(job)
+        if production() and (demo_text(job.subtitles) or demo_audio(path, job.duration)):
+            raise ClipError("检测到演示来源，请用已授权素材重新提交")
         groups, levels = [], []
         chunks = windows(round(job.duration * RATE))
         advance(lease, "音轨分析", f"按采样点规划 {len(chunks)} 个窗口", 4)
@@ -64,9 +89,10 @@ def process(lease: Lease, stop: threading.Event) -> None:
                 result = saved[key]
             else:
                 pcm = decode(path, window)
-                if job.asr_mode == "groq":
+                if job.asr_mode in ASR_MODES:
                     check_active(lease, stop)
-                    rows = providers.transcribe(pcm, window)
+                    verify_job(job)
+                    rows = whisper(pcm, window) if job.asr_mode == "whisper" else providers.transcribe(pcm, replace(window, source=path))
                 elif job.asr_mode == "subtitles":
                     # 已有绝对时间的字幕仅按句首归入核心区，跨界句完整保留一次。
                     rows = [row for row in job.subtitles
@@ -75,21 +101,24 @@ def process(lease: Lease, stop: threading.Event) -> None:
                     rows = []
                 result = {"rows": rows, "energy": energies(pcm, window)}
                 del pcm
-                label = {"groq": "分段转写", "subtitles": "字幕对齐", "local": "声音能量"}[job.asr_mode]
+                label = {"subtitles": "字幕对齐", "local": "声音能量"}.get(job.asr_mode, "分段转写")
                 advance(lease, label, f"窗口 {index}/{len(chunks)}，实际起点 {window.offset:.3f} 秒",
                         4 + round(56 * index / len(chunks)), (key, result))
             groups.append(result["rows"])
             levels.extend(result["energy"])
         transcribed = time.monotonic()
         transcript = stitch(groups)
-        if job.asr_mode == "groq" and not transcript:
+        if job.asr_mode in ASR_MODES and not transcript:
             raise ClipError("语音服务没有识别出可用语句，请检查音轨或提供字幕")
         if not transcript and job.analysis_mode != "local":
             raise ClipError("模型分析需要时间轴文本，请提供字幕或启用语音服务")
         normalized, waveform = normalize(levels)
         # 去掉编码器填充造成的尾部空窗，避免生成不可预览的候选。
         duration = min(job.duration, float(len(levels)))
-        requests = list(batches(transcript)) or [[]]
+        if production() and demo_text(transcript):
+            raise ClipError("演示转写不得用于正式分析")
+        # 共享 CLI 的默认小上下文必须为系统消息与输出留足空间，其他模型采用约六千词元。
+        requests = list(batches(transcript, budget=3000 if job.analysis_mode == "cli" else 6000)) or [[]]
         advance(lease, "候选分析", f"准备分析 {len(requests)} 批" if transcript else "无语义转写，仅按声音能量选段", 62)
         candidates = []
         for index, batch in enumerate(requests, start=1):
@@ -99,6 +128,7 @@ def process(lease: Lease, stop: threading.Event) -> None:
                 output = saved[key]["clips"]
             else:
                 if job.analysis_mode != "local":
+                    verify_job(job)
                     if providers.modes()[1] != job.analysis_mode:
                         raise ClipError("分析模式已更改，请恢复原配置后再继续未完成批次")
                     output = providers.analyze(batch, job.template, duration)
@@ -112,13 +142,25 @@ def process(lease: Lease, stop: threading.Event) -> None:
             raise ClipError("未检测到可用片段，请检查音轨、字幕或分析模型输出")
         for clip in clips:
             # 标识只依赖不可变任务和绝对时段，重试不会给相同片段分配新的下游来源键。
+            if job.analysis_mode != "local":
+                sources = [row["text"] for row in transcript if row["start"] < clip["end"] and row["end"] > clip["start"]]
+                excerpt = " ".join(sources)
+                # 模型偶尔会把邻句写进文案。保留其选段、评分和剪辑建议，文案只允许引用当前时间段可听到的内容。
+                quoted = compact(clip["copy"])
+                if not quoted or quoted not in compact(excerpt):
+                    clip["copy"] = excerpt[:600]
+                clip["evidence"] = f"模型按{len(sources)}句原文选段，原片 {clip['start']:.3f}–{clip['end']:.3f} 秒，文案取自片内原文"
             clip["id"] = fingerprint({"job": job.id, "start": clip["start"], "end": clip["end"]})[:24]
+        verify_job(job)
+        automatic = (job.asr_mode in ASR_MODES and job.provenance.get("auto_feedback")
+                     and not job.sample and not job.provenance.get("demo") and bool(job.product_id))
         finished = time.monotonic()
         metrics = {"audio_ms": round((transcribed - begin) * 1000), "analysis_ms": round((finished - transcribed) * 1000),
                    "total_ms": round((finished - begin) * 1000), "audio_windows": len(chunks),
                    "analysis_batches": len(requests), "resumed_batches": len(saved)}
         advance(lease, "分析完成", f"已选出 {len(clips)} 个候选，等待人工选用", 100, status="completed",
-                transcript=transcript, clips=clips, clip_count=len(clips), waveform=waveform, subtitles=[], server_metrics=metrics)
+                transcript=transcript, clips=clips, clip_count=len(clips), waveform=waveform, subtitles=[],
+                feedback_status="pending" if automatic else "manual", server_metrics=metrics)
 
 
 def heartbeat(lease: Lease, done: threading.Event, stop: threading.Event) -> None:
@@ -165,7 +207,8 @@ def serve(stop: threading.Event) -> None:
     """持续领取直至 stop:Event 置位，无返回，异常退避并记录类别，避免工作线程静默退出。"""
     while not stop.is_set():
         try:
-            if not run_once(stop):
+            processed = run_once(stop)
+            if not stop.is_set() and not run_feedback() and not processed:
                 stop.wait(0.6)
         except Exception as exc:
             LOG.error("队列暂时不可用 category=%s", type(exc).__name__)

@@ -33,7 +33,8 @@ class Job(Base):
 
     __tablename__ = "clip_jobs"
     __table_args__ = (UniqueConstraint("shop_id", "request_id"), Index("ix_clips_queue", "status", "lease_until", "created_at"),
-                      Index("ix_clips_history", "shop_id", "created_at"))
+                      Index("ix_clips_history", "shop_id", "created_at"),
+                      Index("ix_clips_feedback_queue", "feedback_status", "feedback_after"))
     id: Mapped[str] = mapped_column(String(32), primary_key=True, default=uid)
     shop_id: Mapped[str] = mapped_column(String(100))
     creator: Mapped[str] = mapped_column(String(128))
@@ -66,6 +67,12 @@ class Job(Base):
     clips: Mapped[list] = mapped_column(JSON, default=list, deferred=True)
     clip_count: Mapped[int] = mapped_column(default=0)
     feedback_id: Mapped[str | None] = mapped_column(String(200))
+    provenance: Mapped[dict] = mapped_column(JSON, default=dict)
+    feedback_status: Mapped[str] = mapped_column(String(16), default="manual")
+    feedback_attempts: Mapped[int] = mapped_column(default=0)
+    feedback_after: Mapped[float] = mapped_column(default=0.0)
+    feedback_token: Mapped[str | None] = mapped_column(String(32))
+    feedback_error: Mapped[str | None] = mapped_column(String(240))
 
 
 class Audio(Base):
@@ -131,7 +138,7 @@ def enqueue(session: Session, me: Actor, path: Path, request_id: str, **fields: 
     """用 session:Session 为 me:Actor 入队 path:Path 的音轨，request_id:str 与 fields:object 定义幂等内容，返回任务和创建标记，冲突抛 ClipError。"""
     with path.open("rb") as source:
         digest = hashlib.file_digest(source, "sha256").hexdigest()
-    signature = fingerprint({"file": digest, **{k: v for k, v in fields.items() if k not in ("asr_mode", "analysis_mode")}})
+    signature = fingerprint({"file": digest, **{k: v for k, v in fields.items() if k not in ("asr_mode", "analysis_mode", "provenance")}})
     existing = session.scalar(select(Job).where(Job.shop_id == me.shop_id, Job.request_id == request_id))
     if existing:
         if existing.fingerprint != signature:

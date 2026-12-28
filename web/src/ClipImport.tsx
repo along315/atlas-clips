@@ -2,7 +2,7 @@ import { useEffect, useId, useRef, useState, type ChangeEvent, type FormEvent, t
 import { AudioLines, FileVideo2, Film, FolderOpen, LoaderCircle, ShieldCheck, X } from "lucide-react";
 import { api } from "./api";
 import { analyses, capacity, problem, templates, timecode, voices, type Job, type Jobs, type Metrics } from "./clipModel";
-import { durationOf, extract, sampleFile } from "./clipMedia";
+import { durationOf, extract } from "./clipMedia";
 
 /** 原生对话框的标题、内容、关闭函数和进行中锁。 */
 interface DialogProps {
@@ -74,6 +74,8 @@ export function useOperation() {
 /** 导入界面依赖当前适配器信息、关闭回调与新任务接管回调。 */
 interface ImportProps {
   jobs: Jobs;
+  example?: () => void;
+  working: (value: boolean) => void;
   close: () => void;
   created: (job: Job, file: File, metrics: Metrics) => void;
 }
@@ -94,7 +96,7 @@ function requestId(): string {
 }
 
 /** 根据 ImportProps 渲染新建任务表单，返回 JSX。媒体和 HTTP 异常在表单内报告。 */
-export function ClipImport({ jobs, close, created }: ImportProps) {
+export function ClipImport({ jobs, close, created, example, working }: ImportProps) {
   const [file, setFile] = useState<File>();
   const [duration, setDuration] = useState(0);
   const [title, setTitle] = useState("");
@@ -104,7 +106,16 @@ export function ClipImport({ jobs, close, created }: ImportProps) {
   const original = useRef<HTMLInputElement>(null);
   const identifier = useRef("");
   const op = useOperation();
+  /** 将本地处理锁同步给外层导航，无参数、返回值或异常。 */
+  function lockNavigation(): void { working(op.busy); }
+  useEffect(lockNavigation, [op.busy, working]);
   const [uploading, setUploading] = useState(false);
+  const [energy, setEnergy] = useState(false);
+  const canRecognize = jobs.asr_ready === true && jobs.asr_mode !== "local";
+  const allowEnergy = jobs.production === false && jobs.asr_mode === "local";
+  const hasSource = Boolean(subtitle) || canRecognize || (energy && allowEnergy);
+  /** 接收复选框 ChangeEvent，明确选用演示环境的音量选段。无返回值或异常。 */
+  function toggleEnergy(event: ChangeEvent<HTMLInputElement>): void { setEnergy(event.target.checked); }
   /** 修改任意输入时使旧请求号失效，无参数、返回值或异常。 */
   function changed(): void { identifier.current = ""; }
   /** 打开本地文件对话框，无参数、返回值或异常。 */
@@ -117,25 +128,21 @@ export function ClipImport({ jobs, close, created }: ImportProps) {
   }
   /** 取消字幕关联，无参数、返回值或异常。 */
   function removeSubtitle(): void { changed(); setSubtitle(""); setSubtitleName(""); }
-  /** 读取本地 File 或缺省下载合成样本，返回 Promise<void>，失败保留可重选的界面。 */
-  async function choose(local?: File): Promise<void> {
-    const signal = op.begin(local ? "读取媒体信息" : "载入合成示例与字幕");
+  /** 核对用户选择的本地 File，返回 Promise<void>，解码失败后清除旧文件防止误传。 */
+  async function choose(local: File): Promise<void> {
+    const signal = op.begin("读取媒体信息");
+    setFile(undefined);
+    setEnergy(false);
+    removeSubtitle();
     try {
-      const selected = local ?? await sampleFile(signal);
-      const length = await durationOf(selected);
-      const captions = local ? "" : (await api<{ subtitles: string }>("/api/sample/subtitles", { signal })).subtitles;
+      const length = await durationOf(local);
       signal.throwIfAborted();
-      changed();
-      setFile(selected);
-      setTitle(local ? local.name.replace(/\.[^.]+$/, "").slice(0, 100) : "远行服务包 · 直播回放");
+      setFile(local);
+      setTitle(local.name.replace(/\.[^.]+$/, "").slice(0, 100));
       setDuration(length);
-      setSubtitle(captions);
-      setSubtitleName(captions ? "示例配套字幕" : "");
     } catch (error) { op.setError(problem(error)); }
     finally { op.finish(); }
   }
-  /** 使用合成视频，无参数、返回值或异常。 */
-  function example(): void { void choose(); }
   /** 接收文件输入 ChangeEvent，允许重选同一原片，无返回值或异常。 */
   function localFile(event: ChangeEvent<HTMLInputElement>): void {
     const source = event.target.files?.[0];
@@ -147,11 +154,13 @@ export function ClipImport({ jobs, close, created }: ImportProps) {
     const text = event.target.files?.[0];
     event.target.value = "";
     if (!text) return;
-    op.begin("读取字幕");
+    const signal = op.begin("读取字幕");
     try {
       if (text.size > 1_000_000) throw new Error("字幕请控制在 1 MB 以内。");
       const body = await text.text();
       if (!body.trim() || !body.includes("-->")) throw new Error("请选择带时间码的 SRT 或 WebVTT 字幕。");
+      signal.throwIfAborted();
+      setEnergy(false);
       setSubtitle(body);
       setSubtitleName(text.name);
     } catch (error) { op.setError(problem(error)); }
@@ -160,19 +169,20 @@ export function ClipImport({ jobs, close, created }: ImportProps) {
   /** 接收表单提交事件，提音后提交并转交新任务。返回 Promise<void>，失败保留原片和未改动请求的幂等标识。 */
   async function submit(event: FormEvent<HTMLFormElement>): Promise<void> {
     event.preventDefault();
-    if (!file || op.busy) return;
+    if (!file || op.busy || !hasSource) return;
     const form = new FormData(event.currentTarget);
+    const product = String(form.get("product_id") ?? "").trim();
     const metrics: Metrics = {};
     const signal = op.begin("准备原片");
     try {
-      if (!title.trim() || !String(form.get("product_id")).trim()) throw new Error("请填写任务标题和商品编码。");
+      if (!title.trim() || !product) throw new Error("请填写任务标题和商品编码。");
       const audio = await extract({ file, signal, metrics, report: op.report });
       signal.throwIfAborted();
       // 显式构造白名单，绝不把承载原片的 input 或源文件名透传到上传请求。
       const payload = new FormData();
       payload.set("audio", audio);
       payload.set("original_bytes", String(file.size));
-      payload.set("product_id", String(form.get("product_id")).trim());
+      payload.set("product_id", product);
       payload.set("title", title.trim());
       payload.set("template", template);
       if (subtitle) payload.set("subtitles", subtitle);
@@ -192,9 +202,15 @@ export function ClipImport({ jobs, close, created }: ImportProps) {
     } finally { setUploading(false); op.finish(); }
   }
   // 没有字幕且未启用语音识别时，后端只分析声音能量，不能把部署中的文本模型算作本次来源。
-  const energyOnly = !subtitle && jobs.asr_mode === "local";
-  return <Dialog title="新建切片任务" close={close} busy={op.busy}>
-    <form id="clip-import" className="modal-body stack" onSubmit={submit} onChange={changed}>
+  const energyOnly = !subtitle && allowEnergy && energy;
+  return <section className="panel stack clip-import-page" aria-label="新建切片任务">
+    <div className="panel-head"><h2>导入原片</h2><span className="badge info">{analyses[jobs.analysis_mode]}</span></div>
+    <div className="inset stack">
+      <div className="between"><strong>{subtitle ? voices.subtitles : jobs.production && jobs.asr_mode === "local" ? "语音识别未配置" : voices[jobs.asr_mode]}</strong>
+        <span>{subtitle ? "已选择字幕 · 人工回流" : energyOnly ? "仅音量 · 禁止回流" : canRecognize ? (jobs.auto_feedback ? "识别后自动送审" : "识别后人工回流") : "需导入带时间码字幕"}</span></div>
+      {jobs.asr_note && !subtitle && <p>{jobs.asr_note}</p>}
+    </div>
+    <form id="clip-import" className="stack" onSubmit={submit} onChange={changed}>
       <div className="clip-source">
         {file ? <FileVideo2 size={30} /> : <FolderOpen size={32} />}
         <strong>{file ? file.name : "选择有声视频"}</strong>
@@ -202,25 +218,28 @@ export function ClipImport({ jobs, close, created }: ImportProps) {
         <div className="actions">
           <input hidden ref={original} aria-label="原片文件" type="file" accept="video/*" onChange={localFile} />
           <button type="button" onClick={browse} disabled={op.busy}>{file ? "更换原片" : "选择本地原片"}</button>
-          <button type="button" onClick={example} disabled={op.busy}><Film />使用合成示例</button>
+          {jobs.production === false && jobs.sample_available && example && <button type="button" onClick={example} disabled={op.busy}><Film />打开合成示例</button>}
         </div>
       </div>
-      <label>任务标题<input required value={title} onChange={changeTitle} disabled={op.busy} maxLength={100} placeholder="例如，远行服务包春季专场" /></label>
+      <label>任务标题<input required value={title} onChange={changeTitle} disabled={op.busy} maxLength={100} placeholder="填写本次回放的名称" /></label>
       <div className="form-grid">
-        <label>商品编码<input name="product_id" defaultValue="TRAVEL-01" required maxLength={80} pattern="[a-zA-Z0-9._\-]+" title="仅支持英文字母、数字、点、下划线和连字符" disabled={op.busy} /></label>
+        <label>商品编码<input name="product_id" placeholder="输入本店商品编码" required maxLength={80} pattern="[a-zA-Z0-9._\-]+" title="仅支持英文字母、数字、点、下划线和连字符" disabled={op.busy} /></label>
         <label>分析模板<select value={template} onChange={changeTemplate} disabled={op.busy}>
-          <option value="live">直播 · 卖点演示</option><option value="interview">访谈 · 完整问答</option><option value="lecture">讲座 · 知识要点</option>
+          <option value="live">直播 · 卖点演示</option><option value="interview">访谈 / 面试 · 完整问答</option><option value="lecture">讲座 · 知识要点</option>
         </select></label>
       </div>
       {subtitle ? <div className="between"><span>字幕 · {subtitleName}</span><button type="button" className="link" onClick={removeSubtitle} disabled={op.busy}>移除字幕</button></div>
-        : <label>配套字幕（可选，SRT 或 WebVTT）<input type="file" accept=".vtt,.srt" onChange={captions} disabled={!file || op.busy} /></label>}
+        : <label>配套字幕（{canRecognize || energyOnly ? "可选" : "必填"}，SRT 或 WebVTT）<input type="file" accept=".vtt,.srt" onChange={captions} disabled={!file || op.busy} /></label>}
+      {!subtitle && allowEnergy && <label className="check">
+        <input type="checkbox" checked={energy} onChange={toggleEnergy} disabled={op.busy || !file} />仅按声音强度选段（无语义转写）
+      </label>}
       <div className="clip-privacy"><ShieldCheck size={18} /><div>原片留在浏览器，仅提交 MP3 音轨和所选字幕。<br />
-        <small>{subtitle ? voices.subtitles : voices[jobs.asr_mode]} · {analyses[energyOnly ? "local" : jobs.analysis_mode]}{energyOnly && " · 无语义转写"}</small></div></div>
+        <small>{!hasSource ? "待选择字幕" : (subtitle ? voices.subtitles : voices[jobs.asr_mode]) + " · " + analyses[energyOnly ? "local" : jobs.analysis_mode]}</small></div></div>
       {op.status}
     </form>
-    <footer className="modal-foot">
+    <footer className="form-actions">
       {op.busy ? <button onClick={op.cancel}>{uploading ? "停止等待" : "取消处理"}</button> : <button onClick={close}>取消</button>}
-      <button className="primary" form="clip-import" disabled={!file || op.busy}><AudioLines />提取音轨并分析</button>
+      <button className="primary" form="clip-import" disabled={!file || !hasSource || op.busy}><AudioLines />提取音轨并分析</button>
     </footer>
-  </Dialog>;
+  </section>;
 }

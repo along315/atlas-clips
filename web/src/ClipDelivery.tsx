@@ -2,7 +2,7 @@ import { useEffect, useRef, useState, type ChangeEvent } from "react";
 import { Archive, CheckCircle2, Download, FileVideo2, FolderInput, RefreshCw, Send } from "lucide-react";
 import { api } from "./api";
 import { archive, download, fileStem, renderBatch, sampleFile, type Result } from "./clipMedia";
-import { capacity, problem, timecode, type Clip, type Job, type Metrics } from "./clipModel";
+import { capacity, deliverable, problem, sending, timecode, type Clip, type Job, type Metrics } from "./clipModel";
 import { Dialog, useOperation } from "./ClipImport";
 
 /** 渲染或投递使用的任务、回读和关闭入口。 */
@@ -45,8 +45,11 @@ export function Feedback({ job, close, reload }: DeliveryProps) {
     const signal = op.begin("核对回流进度");
     try {
       const path = "/api/jobs/" + job.id;
-      const latest = await api<Job>(path, { signal });
+      const latest = await api<Job>(path, { signal: AbortSignal.any([signal, AbortSignal.timeout(15000)]) });
       if (latest.feedback_id) setReceipt(latest.feedback_id);
+      else if (!deliverable(latest) || sending(latest) || latest.feedback_status === "sent" || !latest.transcript.length) {
+        throw new Error("当前任务不能重复回流，请核对最新状态。");
+      }
       else {
         op.report("正在提交转写", null);
         const result = await api<{ id: string }>(path + "/feedback", {
@@ -117,6 +120,8 @@ export function ClipDelivery({ job, clips, source, metrics, modified, reload, cl
     const signal = op.begin("读取原片");
     const values: Metrics = {};
     try {
+      // 只有带后端样本标记的演示任务可以使用内置原片，缺失本地文件绝不能替换为样本。
+      if (!loaded.current && !job.sample) throw new Error("请先重新关联本地原片。");
       loaded.current ??= await sampleFile(signal);
       await renderBatch({ file: loaded.current, signal, report: op.report, metrics: values }, pending, record);
       signal.throwIfAborted();
@@ -162,16 +167,16 @@ export function ClipDelivery({ job, clips, source, metrics, modified, reload, cl
   function review(): void { setConfirm(!confirm); }
   /** 发送已预览的单份成片，无参数，返回 Promise<void>。失败保留输出供核对与重试。 */
   async function publish(): Promise<void> {
-    if (!rendered || !confirm || edited || oversized || receipt || op.busy) return;
+    if (!deliverable(job) || !rendered || !confirm || edited || oversized || receipt || op.busy) return;
     setPublishing(true);
     const signal = op.begin("核对入库记录");
     try {
       const path = "/api/jobs/" + job.id;
-      const current = await api<Job>(path, { signal });
+      const current = await api<Job>(path, { signal: AbortSignal.any([signal, AbortSignal.timeout(15000)]) });
       const existing = current.clips.find(matches);
       /** 检查 Clip 是否为当前预览的片段，返回布尔值，无异常。 */
       function matches(clip: Clip): boolean { return clip.id === previewId; }
-      if (!existing || existing.start !== rendered.clip.start || existing.end !== rendered.clip.end) {
+      if (!deliverable(current) || !existing || existing.start !== rendered.clip.start || existing.end !== rendered.clip.end) {
         throw new Error("候选片段已变化，请刷新任务后重新裁切。");
       }
       let id = existing.asset_id;
@@ -213,9 +218,9 @@ export function ClipDelivery({ job, clips, source, metrics, modified, reload, cl
         <button onClick={saveClip}><FileVideo2 />下载 MP4</button>
         {receipt ? <small className="clip-good">已入素材库 · {receipt}</small>
           : edited ? <small>本地编辑版仅供下载</small> : oversized ? <small>文件超过 64 MiB，无法入库</small>
-          : !confirm && <button onClick={review}><FolderInput />选用入库</button>}
+          : deliverable(job) && !confirm && <button onClick={review}><FolderInput />选用入库</button>}
       </div>}
-      {confirm && !receipt && rendered && <div className="inset stack">
+      {deliverable(job) && confirm && !receipt && rendered && <div className="inset stack">
         <strong>将「{rendered.clip.title}」送至素材库？</strong>
         <span>{job.product_id} · {timecode(rendered.clip.start, true)} – {timecode(rendered.clip.end, true)} · {capacity(rendered.blob.size)}</span>
         <div className="actions"><button onClick={review} disabled={op.busy}>返回</button>

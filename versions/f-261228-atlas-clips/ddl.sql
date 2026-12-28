@@ -69,9 +69,17 @@ CREATE TABLE clip_jobs (
     clips JSON NOT NULL,
     clip_count INTEGER NOT NULL,
     feedback_id VARCHAR(200),
+    provenance JSON NOT NULL,
+    feedback_status VARCHAR(16) NOT NULL,
+    feedback_attempts INTEGER NOT NULL,
+    feedback_after DOUBLE PRECISION NOT NULL,
+    feedback_token VARCHAR(32),
+    feedback_error VARCHAR(240),
     PRIMARY KEY (id),
     UNIQUE (shop_id, request_id)
 );
+
+CREATE INDEX ix_clips_feedback_queue ON clip_jobs (feedback_status, feedback_after);
 
 CREATE INDEX ix_clips_history ON clip_jobs (shop_id, created_at);
 
@@ -85,9 +93,9 @@ CREATE TABLE atlas_sessions (
     FOREIGN KEY(user_id) REFERENCES atlas_accounts (id) ON DELETE CASCADE
 );
 
-CREATE INDEX ix_atlas_sessions_expires ON atlas_sessions (expires);
-
 CREATE INDEX ix_atlas_sessions_user_id ON atlas_sessions (user_id);
+
+CREATE INDEX ix_atlas_sessions_expires ON atlas_sessions (expires);
 
 CREATE TABLE clip_audio (
     shop_id VARCHAR(100) NOT NULL,

@@ -185,10 +185,13 @@ def test_shared_runtime_validates_request_and_response(monkeypatch: pytest.Monke
     monkeypatch.setenv("CLIPS_ANALYSIS", "shared")
     monkeypatch.setenv("ATLAS_LLM_MODE", "appkey")
     monkeypatch.setenv("ATLAS_LLM_MODEL", "synthetic-runtime")
+    monkeypatch.setenv("ATLAS_LLM_APPKEY", "isolated-transport")
+    monkeypatch.setenv("ATLAS_LLM_BASE_URL", "http://127.0.0.1:11434/v1")
     calls = []
 
-    async def post(body: dict, deadline: float) -> dict:
-        """检查 body:dict 和 deadline:float 的真实请求映射，返回模拟原始响应，失败抛 AssertionError。"""
+    async def post(body: dict, deadline: float, endpoint: tuple[str, str]) -> dict:
+        """检查 body 字典、deadline 截止秒和 endpoint 地址凭据字符串对，返回回环协议响应字典，失败抛 AssertionError。"""
+        assert endpoint == ("http://127.0.0.1:11434/v1/chat/completions", "isolated-transport")
         assert body["stream"] is False and body["model"] == "synthetic-runtime" and deadline > 0
         assert body["response_format"] == {"type": "json_object"}
         calls.append(body["messages"][1]["content"])

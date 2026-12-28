@@ -4,7 +4,7 @@ import { api, logout, type User } from "./api";
 import { ClipImport } from "./ClipImport";
 import { ClipEditor } from "./ClipEditor";
 import { HistoryPanel, JobProgress, ProcessingData, Status } from "./ClipRecords";
-import { analyses, inProgress, problem, roles, templates, timecode, voices, type Job, type JobEvent, type Jobs, type Metrics } from "./clipModel";
+import { analyses, feedbackLabel, inProgress, problem, roles, sending, templates, timecode, voices, type Job, type JobEvent, type Jobs, type Metrics } from "./clipModel";
 import "./atlas.css";
 import "./product.css";
 
@@ -33,7 +33,7 @@ function useEvents(job: Job | undefined, replace: (next: Job) => void): string {
       stream?.close();
       window.clearTimeout(timer);
       try {
-        snapshot = await api<Job>(path, { signal: signal.signal });
+        snapshot = await api<Job>(path, { signal: AbortSignal.any([signal.signal, AbortSignal.timeout(15000)]) });
         if (signal.signal.aborted) return;
         cursor = snapshot.events.at(-1)?.id ?? 0;
         replace(snapshot);
@@ -68,6 +68,8 @@ function useEvents(job: Job | undefined, replace: (next: Job) => void): string {
       if (typeof EventSource === "undefined") { setStatus("定时更新"); void recover(); return; }
       setStatus("正在同步");
       stream = new EventSource(path + "/events?after=" + cursor);
+      // 部分代理会吞掉事件但保持连接，定期核对快照，避免没有 error 事件时永远停在旧阶段。
+      timer = window.setTimeout(recover, 25000);
       stream.onopen = online;
       stream.onmessage = receive;
       stream.onerror = recover;
@@ -96,6 +98,9 @@ export default function Product({ user }: { user: User }) {
   const [job, setJob] = useState<Job>();
   const [offset, setOffset] = useState(0);
   const [creating, setCreating] = useState(false);
+  const [importing, setImporting] = useState(false);
+  const [feedbackOffline, setFeedbackOffline] = useState(false);
+  const [failedSelection, setFailedSelection] = useState("");
   const [busy, setBusy] = useState(allowed);
   const [error, setError] = useState("");
   const [warning, setWarning] = useState("");
@@ -105,9 +110,22 @@ export default function Product({ user }: { user: User }) {
   const request = useRef<AbortController | undefined>(undefined);
   const toggle = useRef<HTMLButtonElement>(null);
   const sidebar = useRef<HTMLElement>(null);
+  const latestSnapshot = useRef<Job | undefined>(undefined);
   /** 将同一任务的最新状态写入列表，未加载时保持空值。接收 Job，无返回值或异常。 */
   function replace(next: Job): void {
     if (current.current !== next.id) return;
+    const previous = latestSnapshot.current;
+    // SSE、指标回读和回流状态独立到达。旧响应不能覆盖新事件或已经确认的投递凭证。
+    if (previous?.id === next.id) {
+      if ((previous.events.at(-1)?.id ?? 0) > (next.events.at(-1)?.id ?? 0)) return;
+      if (previous.feedback_id && !next.feedback_id) return;
+      if ((previous.feedback_attempts ?? 0) > (next.feedback_attempts ?? 0)) return;
+      if (previous.feedback_status === "failed" && sending(next) && previous.feedback_attempts === next.feedback_attempts) return;
+      const confirmed = new Map<string, string>();
+      for (const clip of previous.clips) if (clip.asset_id) confirmed.set(clip.id, clip.asset_id);
+      for (const clip of next.clips) if (confirmed.has(clip.id) && !clip.asset_id) return;
+    }
+    latestSnapshot.current = next;
     setJob(next);
     /** 按任务编号替换 Jobs 的摘要，返回新 Jobs 或空值，无异常。 */
     function update(list?: Jobs): Jobs | undefined {
@@ -119,9 +137,38 @@ export default function Product({ user }: { user: User }) {
     setJobs(update);
   }
   const channel = useEvents(job, replace);
+  const pendingId = job && sending(job) ? job.id : "";
+  /** 分析终态后单独跟踪自动回流。无参数，返回可选清理函数，断线时延长轮询间隔。 */
+  function followDelivery() {
+    setFeedbackOffline(false);
+    if (!pendingId) return;
+    const controller = new AbortController();
+    let timer = window.setTimeout(poll, 1500);
+    /** 逐次读取 Job，等待上次完成再调度，无参数，返回 Promise<void>，请求失败显示断线状态。 */
+    async function poll(): Promise<void> {
+      try {
+        const data = await api<Job>("/api/jobs/" + encodeURIComponent(pendingId), {
+          signal: AbortSignal.any([controller.signal, AbortSignal.timeout(15000)]),
+        });
+        if (controller.signal.aborted) return;
+        setFeedbackOffline(false);
+        replace(data);
+        if (sending(data)) timer = window.setTimeout(poll, 3000);
+      } catch {
+        if (controller.signal.aborted) return;
+        setFeedbackOffline(true);
+        timer = window.setTimeout(poll, 8000);
+      }
+    }
+    /** 停止前一任务的回流监听，无参数、返回值或异常。 */
+    function release(): void { controller.abort(); window.clearTimeout(timer); }
+    return release;
+  }
+  useEffect(followDelivery, [pendingId]);
   /** 激活 Job 并恢复仅存在于本次会话内的文件引用，无返回值或异常。 */
   function select(next: Job): void {
     current.current = next.id;
+    setFailedSelection("");
     setFile(sources.current.get(next.id));
     setWarning("");
     const url = new URL(window.location.href);
@@ -142,6 +189,7 @@ export default function Product({ user }: { user: User }) {
   async function load(id?: string, index = 0): Promise<void> {
     if (!allowed) return;
     abort();
+    if (id && id !== current.current) setFailedSelection(id);
     const controller = new AbortController();
     request.current = controller;
     const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(20000)]);
@@ -193,6 +241,8 @@ export default function Product({ user }: { user: User }) {
   useEffect(navigation, [open]);
   /** 切换到 Page 业务视图，无返回值或异常。 */
   function change(destination: Page): void {
+    if (importing) return;
+    setCreating(false);
     setPage(destination);
     closeNav();
     if (destination === "history") void load(undefined, offset);
@@ -203,7 +253,15 @@ export default function Product({ user }: { user: User }) {
   /** 加载数字页码指定的记录，无返回值或异常。 */
   function loadPage(index: number): void { void load(undefined, index); }
   /** 刷新当前任务和列表，无参数、返回值或异常。 */
-  function refresh(): void { void load(undefined, offset); }
+  function refresh(): void { void load(failedSelection || undefined, offset); }
+  /** 清除无权访问或已过期的分享链接，回到当前店铺的任务记录。无参数、返回值或异常。 */
+  function listInstead(): void {
+    setFailedSelection("");
+    const url = new URL(window.location.href);
+    url.searchParams.delete("job");
+    window.history.replaceState(null, "", url);
+    change("history");
+  }
   /** 退出前清除分享地址中的任务编号，防止下一个店铺继承上次任务链接。无参数，返回 Promise<void>，失败由公共会话组件提示。 */
   async function signOut(): Promise<void> {
     const url = new URL(window.location.href);
@@ -212,9 +270,13 @@ export default function Product({ user }: { user: User }) {
     await logout();
   }
   /** 打开新建任务窗口，无参数、返回值或异常。 */
-  function create(): void { setCreating(true); }
+  function create(): void { setCreating(true); window.scrollTo(0, 0); }
   /** 关闭新建任务窗口，无参数、返回值或异常。 */
-  function closeImport(): void { setCreating(false); }
+  function closeImport(): void { setImporting(false); setCreating(false); }
+  /** 只打开已有且被后端标为示例的任务，样本不得重新包装成普通上传。无参数、返回值或异常。 */
+  function openExample(): void {
+    if (jobs?.production === false && jobs.sample_available && sampleId) openJob(sampleId);
+  }
   /** 按字符串任务编号保留最多八个 File 句柄，以免连续导入样本时长期占用内存。无返回值或异常。 */
   function retain(id: string, source: File): void {
     const cache = sources.current;
@@ -252,7 +314,8 @@ export default function Product({ user }: { user: User }) {
     select(next);
     setOffset(0);
     closeImport();
-    change("edit");
+    setPage("edit");
+    window.scrollTo(0, 0);
     void measure(next.id, values);
   }
   /** 从已保存的任务状态重试失败步骤，无参数，返回 Promise<void>，冲突时允许刷新状态。 */
@@ -261,24 +324,26 @@ export default function Product({ user }: { user: User }) {
     setBusy(true);
     setError("");
     try {
-      const updated = await api<Job>("/api/jobs/" + job.id + "/retry", { method: "POST" });
+      const updated = await api<Job>("/api/jobs/" + job.id + "/retry", { method: "POST", signal: AbortSignal.timeout(30000) });
       replace(updated);
       await read(job.id);
     } catch (reason) { setError(problem(reason)); }
     finally { setBusy(false); }
   }
+  const blockedSample = job?.sample && (jobs?.production !== false || !jobs.sample_available);
   const links = [];
   for (const [key, Icon] of menu) {
     /** 定位对应侧栏页面，无参数、返回值或异常。 */
     function go(): void { change(key); }
     links.push(<button key={key} className={"nav-item" + (page === key ? " active" : "")} onClick={go}
-      aria-current={page === key ? "page" : undefined} disabled={!allowed || (key === "metrics" && !job)}>
+      aria-current={page === key ? "page" : undefined} disabled={!allowed || importing || (key === "metrics" && (!job || !!failedSelection || !!blockedSample))}>
       <Icon />{pages[key]}</button>);
   }
-  const shop = user.shop_id === "shop-a" ? "A 店" : user.shop_id === "shop-b" ? "B 店" : user.shop_id;
+  const shop = user.shop_id;
+  let sampleId = "";
+  for (const item of jobs?.items ?? []) if (item.sample) { sampleId = item.id; break; }
   const editor = page !== "history";
-  const mode = jobs?.asr_mode === "local" && jobs.analysis_mode === "local" ? "离线模式"
-    : jobs?.asr_mode === "local" && jobs.analysis_mode === "cli" ? "本地大模型" : "外部服务";
+  const mode = jobs ? (jobs.asr_ready && jobs.asr_mode !== "local" ? voices[jobs.asr_mode] : "字幕导入") + " · " + analyses[jobs.analysis_mode] : "";
   return <div className={open ? "app nav-open" : "app"} data-product="clips">
     <aside ref={sidebar} className="sidebar" id="nav" aria-label="主导航">
       <div className="brand"><span className="brand-mark"><Layers3 /></span>Atlas
@@ -287,7 +352,7 @@ export default function Product({ user }: { user: User }) {
       <nav className="nav"><div className="nav-label">工作空间</div>{links}</nav>
       <div className="sidebar-footer"><span className="avatar">{user.name.slice(0, 1)}</span>
         <div>{user.name}<small>{roles[user.role] || "无访问权限"}</small></div>
-        <button className="icon-btn" onClick={signOut} title="退出登录" aria-label="退出登录"><LogOut /></button></div>
+        <button className="icon-btn" onClick={signOut} disabled={importing} title="退出登录" aria-label="退出登录"><LogOut /></button></div>
     </aside>
     {open && <button className="backdrop" aria-label="收起导航" onClick={closeNav} />}
     <div className="workspace" inert={open}>
@@ -302,11 +367,12 @@ export default function Product({ user }: { user: User }) {
       </header>
       <main className="content">
         {!allowed ? <section className="panel empty"><ShieldCheck /><h1>暂无访问权限</h1><p>当前身份没有本店的切片查看权限。</p></section> : <>
-          <div className="page-head">
+          {creating && jobs && canWrite && <ClipImport jobs={jobs} close={closeImport} created={created} example={sampleId ? openExample : undefined} working={setImporting} />}
+          <div className="page-head" hidden={creating}>
             <div>
-              <div className="row"><h1>{page === "edit" && job ? job.title : pages[page]}</h1>
-                {editor && job && <Status item={job} />}</div>
-              {editor && job && <p className="clip-meta">{page === "metrics" && <strong>{job.title}</strong>}
+              <div className="row"><h1>{page === "edit" && job && !failedSelection && !blockedSample ? job.title : pages[page]}</h1>
+                {editor && job && !failedSelection && !blockedSample && <Status item={job} />}</div>
+              {editor && job && !failedSelection && !blockedSample && <p className="clip-meta">{page === "metrics" && <strong>{job.title}</strong>}
                 <span>{job.product_id}</span><span>{templates[job.template]}模板</span><span>{timecode(job.duration)}</span>
                 <span>{voices[job.asr_mode]}{job.asr_mode === "local" ? " · 无语义转写" : ""}</span>
                 <span>{analyses[job.analysis_mode]}</span>{inProgress(job) && <span>{channel}</span>}</p>}
@@ -316,20 +382,25 @@ export default function Product({ user }: { user: User }) {
               {canWrite && <button className="primary" onClick={create} disabled={!jobs || busy}><Plus />新建任务</button>}
             </div>
           </div>
-          {error && <div role="alert" className="notice danger between">{error}<button onClick={refresh} disabled={busy}>重新读取</button></div>}
+          {error && <div role="alert" className="notice danger between">{error}{failedSelection && <button onClick={listInstead} disabled={busy}>返回本店记录</button>}<button onClick={refresh} disabled={busy}>重新读取</button></div>}
           {warning && <div role="status" className="notice warning">{warning}</div>}
           {busy && !job && <div className="loading" role="status">正在读取任务…</div>}
-          {!busy && !job && !error && editor && <section className="panel empty">
+          {!busy && !job && !creating && !error && editor && <section className="panel empty">
             <Film size={34} /><h2>还没有切片任务</h2>
             <p>{canWrite ? "新建任务后即可在本机预览、选择和下载片段。" : "运营提交任务后，可在这里查看分析结果。"}</p>
           </section>}
-          {page === "history" && jobs && <HistoryPanel list={jobs.items} page={offset} open={openJob} load={loadPage} busy={busy} />}
-          {job?.status === "completed" && <ClipEditor key={job.id} job={job} canWrite={canWrite} visible={page === "edit" && !creating}
+          {!creating && page === "history" && jobs && <HistoryPanel list={jobs.items} page={offset} open={openJob} load={loadPage} busy={busy} />}
+          {blockedSample && editor && !creating && <p className="notice warning">此环境已停用合成示例。</p>}
+          {job && !blockedSample && editor && !creating && !failedSelection && (sending(job) || job.feedback_status === "failed") &&
+            <div role="status" className={"notice " + (job.feedback_status === "failed" ? "warning" : "info")}>
+              {feedbackLabel(job)}{job.feedback_attempts > 0 && " · 第 " + job.feedback_attempts + " 次尝试"} {job.feedback_error || ""}{feedbackOffline && " · 网络中断，正在重试"}
+            </div>}
+          {job?.status === "completed" && !blockedSample && !failedSelection && <ClipEditor key={job.id} job={job} canWrite={canWrite} visible={page === "edit" && !creating}
             file={file} connect={associate} reload={reload} metrics={metrics} />}
-          {page === "metrics" && job && <ProcessingData job={job} />}
-          {editor && job && (page === "metrics" || job.status !== "completed") &&
+          {!creating && !failedSelection && !blockedSample && page === "metrics" && job && <ProcessingData job={job} />}
+          {!creating && !failedSelection && !blockedSample && editor && job && (page === "metrics" || job.status !== "completed") &&
             <JobProgress job={job} busy={busy} retry={canWrite ? retry : undefined} />}
-          {creating && jobs && canWrite && <ClipImport jobs={jobs} close={closeImport} created={created} />}
+
         </>}
       </main>
     </div>

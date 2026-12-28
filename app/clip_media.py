@@ -158,3 +158,23 @@ def sample_audio(path: Path = LINKED_SAMPLE) -> bytes:
     """只读取内置授权样本 path:Path 的音轨用于初始化，返回 MP3 bytes，资源缺失或无法抽取抛 ClipError。"""
     return run_media(["ffmpeg", "-v", "error", "-nostdin", "-protocol_whitelist", "file", "-i", str(path),
                       "-map", "0:a:0", "-ac", "1", "-ar", "16000", "-c:a", "libmp3lame", "-b:a", "64k", "-f", "mp3", "pipe:1"])
+
+
+def copy_window(window: Window) -> tuple[bytes, Window]:
+    """对 window:Window 的已校验 MP3 按帧流拷贝，返回原码流 bytes 与实际起点 Window，缺源或长度异常抛 ClipError。"""
+    if not window.source:
+        raise ClipError("找不到分段语音源")
+    streams, _ = probe(window.source, "mp3")
+    delay = round(float(streams[0].get("start_time", 0)) * RATE)
+    # 每个 MPEG-2 Layer III 帧固定 576 个采样点。以可定位的帧向外扩边，保留第一帧解码所需的储备池上下文。
+    first = max(0, (window.start + delay) // 576 - 3)
+    last = (window.end + delay + 575) // 576
+    start = max(0, first * 576 - delay)
+    # -copyts 保留源包时钟，输出侧按完整包切分，不重新量化原本已压缩的语音。
+    payload = run_media(["ffmpeg", "-v", "error", "-nostdin", "-protocol_whitelist", "file", "-copyts",
+                         "-f", "mp3", "-i", str(window.source), "-map", "0:a:0", "-ss", f"{first * 576 / RATE:.6f}",
+                         "-t", f"{(last - first) * 576 / RATE:.6f}", "-c:a", "copy", "-write_xing", "0",
+                         "-id3v2_version", "0", "-f", "mp3", "pipe:1"])
+    if not payload or len(payload) > 13_000_000 or abs(len(payload) / 8000 - window.duration) > 0.35:
+        raise ClipError("语音源分段的实际长度异常")
+    return payload, Window(start, min(window.end, start + round(len(payload) / 8000 * RATE)), window.core_start, window.core_end)

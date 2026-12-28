@@ -19,10 +19,11 @@ interface PlayerProps {
   active?: Clip;
   activate: (clip: Clip) => void;
   reconnect: () => void;
+  checking: boolean;
 }
 
 /** 渲染 PlayerProps 指定的视频、波形和候选区间，返回 JSX，媒体播放异常可见且不影响回看分析结果。 */
-export function ClipPlayer({ ref, job, file, clips, active, activate, reconnect }: PlayerProps) {
+export function ClipPlayer({ ref, job, file, clips, active, activate, reconnect, checking }: PlayerProps) {
   const video = useRef<HTMLVideoElement>(null);
   const stopAt = useRef<number | undefined>(undefined);
   const [time, setTime] = useState(0);
@@ -100,7 +101,7 @@ export function ClipPlayer({ ref, job, file, clips, active, activate, reconnect 
   /** 在媒体元数据就绪时保持用户选择的倍速，无参数、返回值或异常。 */
   function loaded(): void { if (video.current) video.current.playbackRate = speed; }
   /** 解码失败时留下重新关联入口，无参数、返回值或异常。 */
-  function unavailable(): void { setFailed(true); setPlaying(false); setError("原片无法播放，请重新关联受支持的视频。"); }
+  function unavailable(): void { setFailed(true); setPlaying(false); setError(job.sample ? "合成示例无法播放。" : "原片无法播放，请重新关联受支持的视频。"); }
   /** 切换静音，无参数、返回值或异常。 */
   function mute(): void { setMuted(!muted); }
   /** 根据倍速框的 ChangeEvent 更新播放速度，无返回值或异常。 */
@@ -145,9 +146,12 @@ export function ClipPlayer({ ref, job, file, clips, active, activate, reconnect 
           {!playing && <span><Play fill="currentColor" size={22} /></span>}
         </button>
       </> : <div className="clip-missing">
-        <FileVideo size={34} /><strong>重新关联本地原片</strong>
-        <span>分析结果已保留，原片仅在本机打开。</span>
-        <button onClick={reconnect}>选择原片</button>
+        <FileVideo size={34} />
+        {job.sample ? <button onClick={reset}>重新载入示例</button> : <>
+          <strong>重新关联本地原片</strong>
+          <span>分析结果已保留，原片仅在本机打开。</span>
+          <button onClick={reconnect} disabled={checking}>{checking ? "核对中" : "选择原片"}</button>
+        </>}
       </div>}
     </div>
     <div className="clip-transport">
